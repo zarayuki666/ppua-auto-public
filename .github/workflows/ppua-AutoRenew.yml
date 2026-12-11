@@ -2,7 +2,7 @@ name: 🔄 PPUA AutoRenew
 
 on:
   schedule:
-    - cron: '43 2 1 * *'
+    - cron: '26 2 1 * *'
   workflow_dispatch:
 
 permissions:
@@ -12,10 +12,13 @@ permissions:
 jobs:
   renew:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # 这是「上限」不是预期耗时：单域名最坏 15 轮 × 30s ≈ 8 分钟，多账号 × 多域名串行时
+    # 90 分钟会被硬切断（切断后 artifact 有、TG 报告没有）。GitHub 单 job 上限 360。
+    timeout-minutes: 350
     concurrency:
       group: ppua # 这里如果部署多个yml,也要修改这里
-      cancel-in-progress: true
+      # 手动触发不取消正在跑的 run：新 run 排队等待，避免打断续期/签到半路
+      cancel-in-progress: false
     env:
       # ============================================================
       # ★ 模型：代码仓（只读，开发者私有） + 你的私有 Gist（存 domain_phones，加密）
@@ -30,14 +33,23 @@ jobs:
       APP_DIR: code
       PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
       # ---- 域名归属持久化（私有 Gist）----
-      GIST_ID: ${{ secrets.GIST_ID || '0d6c6b5025840f15493fb70539dfe57d' }}
-      # ⚠️ 上面的 GIST_ID 是作者自己的私有 gist，**使用者不要照抄**！请创建你自己的私有 gist，每一个yml都需要不一样的 GIST_ID
+      # ⚠️ 必须在你自己的仓库 Secrets 里配置 GIST_ID（你自己的私有 gist，每个 yml 各一个，别照抄别人的 id）。
+      #    这里不再回退默认值：回退到作者的 gist 会让「GIST_ID 未配置」检查形同虚设，
+      #    别人没配时会静默读到/写到作者的 gist（写回还必然 404/403）。本仓库已在 Secrets 配好。
+      GIST_ID: ${{ secrets.GIST_ID }}
+      # 创建方法：
       #    （gist.github.com → Create secret gist → 文件 domain_phones.json → 内容 {}），
       #    把 URL 末尾的 id 填到你自己仓库的 Secrets → GIST_ID 覆盖。
-      GIST_PAT: ${{ secrets.GIST_PAT }}                    # Secret：classic PAT(gist scope)
+      GIST_PAT: ${{ secrets.GIST_PAT }}                    # Secret：fine-grained PAT（Gists: Read and write）
       STATE_ENCRYPT_KEY: ${{ secrets.STATE_ENCRYPT_KEY }}
       # ---- 账号（多账号，见 README：email,password[,tg_token,tg_chat][#白名单|白名单2|白名单3|更多名单][!黑名单｜黑名单2｜黑名单3|更多名单]);email1,password2[,tg_token2,tg_chat2][#白名单|白名单2|白名单3|更多名单][!黑名单｜黑名单2｜黑名单3|更多名单]）----
       NICUA_BATCH: ${{ secrets.NICUA_BATCH }}
+      # ---- 登录邮箱验证码 OTP（详见 NICUA-OTP-REQUIREMENTS.md）----
+      # 只注入「账号映射」这一个 Secret；其余参数全部在 ppua_renew.py 里写死为默认值：
+      #   全局开关=false（按账号开靠映射行首 on）、发件人域=nic.ua、标题=Login OTP code、
+      #   超时=300s、轮询=5s、MAX_AGE=600s、扫描 20 条、时区=UTC、不标已读、不额外报成功行
+      # 一行一个账号：otp,nic_email,hub_email,hub_password[,url][,收件人别名]
+      NICUA_OTP_ACCOUNTS: ${{ secrets.NICUA_OTP_ACCOUNTS }}
       # ---- TG 用户会话注册表（setup_tg_session.py 输出）----
       TG_LOGIN_BATCH: ${{ secrets.TG_LOGIN_BATCH }}
       # ---- 代理出口（可选；URL=Secret，端口=Secret）----
@@ -52,7 +64,7 @@ jobs:
       DASHBOARD_GROUP: ${{ secrets.DASHBOARD_GROUP || 'nic.ua' }}
       # ---- 阶段 F RenewHelper（开关/标签=Secrets 可自定义带默认值；URL/密码=Secrets）----
       # RENEWHELPER_SYNC_ENABLED=true=--开启阶段 F RenewHelper，关闭用false
-      RENEWHELPER_SYNC_ENABLED: ${{ secrets.RENEWHELPER_SYNC_ENABLED || 'false' }}
+      RENEWHELPER_SYNC_ENABLED: ${{ secrets.RENEWHELPER_SYNC_ENABLED || 'true' }}
       RENEWHELPER_URL: ${{ secrets.RENEWHELPER_URL }}
       RENEWHELPER_PASSWORD: ${{ secrets.RENEWHELPER_PASSWORD }}
       RENEWHELPER_LABEL: ${{ secrets.RENEWHELPER_LABEL || 'RenewHelper同步' }}
@@ -66,7 +78,7 @@ jobs:
       COLLECT_TG_FOR_DOMAIN: ${{ secrets.COLLECT_TG_FOR_DOMAIN || 'false' }}
       # 域名列表截图开关：SHOW_DOMAIN_LIST=true(默认 true) 时每账号处理完生成「域名列表」长图并发送到 TG；
       # =false 时不生成域名列表截图、也不发送该截图
-      SHOW_DOMAIN_LIST: ${{ secrets.SHOW_DOMAIN_LIST || 'false' }}
+      SHOW_DOMAIN_LIST: ${{ secrets.SHOW_DOMAIN_LIST || 'true' }}
 
     steps:
       - name: 检出触发/公开仓库
@@ -78,8 +90,22 @@ jobs:
           [ -n "$PRIVATE_REPO_TOKEN" ] || { echo "❌ PRIVATE_REPO_TOKEN 未配置（开发者发的只读 PAT）"; exit 1; }
           [ -n "$GIST_ID" ]            || { echo "❌ GIST_ID 未配置（你私有 gist 的 id）"; exit 1; }
           [ -n "$GIST_PAT" ]           || { echo "❌ GIST_PAT 未配置（classic PAT，gist scope）"; exit 1; }
+          [ -n "$NICUA_BATCH" ]        || { echo "❌ NICUA_BATCH 未配置"; exit 1; }
+          # OTP：没配映射不算错（站点不要码时完全用不到）；配了才启用对应账号
+          if [ -z "${NICUA_OTP_ACCOUNTS:-}" ]; then
+            echo "ℹ️ NICUA_OTP_ACCOUNTS 未配置：OTP 不生效（若站点要求验证码会明确报错）"
+          fi
           if [ -z "$STATE_ENCRYPT_KEY" ]; then
-            echo "❌ STATE_ENCRYPT_KEY 未配置，domain_phones 将以明文存入 gist（不推荐）"
+            echo "⚠️ STATE_ENCRYPT_KEY 未配置：TG 会话不会落盘、domain_phones 可能明文存入 gist"
+          fi
+          # PAT 过期/未授权时，checkout 只会报 "Repository not found"，极难排查 → 先探一次
+          code=$(curl -s -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $PRIVATE_REPO_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$PRIVATE_REPO")
+          if [ "$code" != "200" ]; then
+            echo "❌ PRIVATE_REPO_TOKEN 无法访问 $PRIVATE_REPO（HTTP $code）：PAT 已过期或未授权该私有仓"
+            exit 1
           fi
 
       - name: 检出开发者私有代码仓（只读）
@@ -142,17 +168,25 @@ jobs:
             ${{ env.APP_DIR }}/socks5_proxy.txt
             ${{ env.APP_DIR }}/proxy_result.json
             ${{ env.APP_DIR }}/screenshots/**/*
-          retention-days: 400
+          # 公开仓 artifact 保留期上限 90 天（超过会被服务端拒绝/静默截断），
+          # 400 天也没有意义：审计截图只服务于最近几次排查。
+          retention-days: 30
           if-no-files-found: warn
 
       - name: 清理本地审计产物
         if: always()
         working-directory: ${{ env.APP_DIR }}
         run: |
-          rm -rf screenshots sing-box_config.json socks5_proxy.txt proxy_result.json || true
+          # state/：write_state_session 产生的会话缓存（含加密后的 session）
+          # use_external_socks.txt：旧版 parse_socks5 的残留副作用文件
+          rm -rf screenshots sing-box_config.json socks5_proxy.txt proxy_result.json \
+                 use_external_socks.txt state __pycache__ || true
 
       - name: 提交执行时间
         if: always()
+        # time.txt 只是「保活用」的提交：分支保护 / 并发 rebase 冲突不该把整轮标记为失败
+        # （此时续期与 TG 报告早已完成）
+        continue-on-error: true
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -161,12 +195,22 @@ jobs:
           if git diff --cached --quiet; then
             echo "time.txt 无变化"
           else
-            git commit -m "更新时间文件: $(date +'%Y-%m-%d %H:%M:%S')"
-            git pull --rebase origin main
-            git push origin HEAD:main
+            for _try in 1 2 3; do
+              git fetch origin main
+              git reset --soft FETCH_HEAD
+              git commit -m "更新时间文件: $(date +'%Y-%m-%d %H:%M:%S')"
+              if git push origin HEAD:main; then
+                echo "time.txt 已推送"
+                exit 0
+              fi
+              echo "第 $_try 次推送冲突，重试"
+              sleep 3
+            done
+            echo "::warning::time.txt 3 次推送均失败，本次未更新（不影响续期结果）"
           fi
 
       - name: 清理旧运行
+        if: always()
         uses: Mattraks/delete-workflow-runs@v2
         with:
           token: ${{ github.token }}
