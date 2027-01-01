@@ -2,7 +2,7 @@ name: 🔄 PPUA AutoRenew
 
 on:
   schedule:
-    - cron: '43 0 1 * *'
+    - cron: '25 1 1 * *'
   workflow_dispatch:
 
 permissions:
